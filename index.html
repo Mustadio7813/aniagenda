@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AniAgenda</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1b1d3a">
+<style>
+:root{color-scheme:dark;--bg:#1b1d3a;--card:#272a52;--text:#f1efff;--dim:#aaa8d0;--on:#ffc857;--line:#3d4173}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
+main,header{max-width:980px;margin:auto;padding:12px}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+h1{margin:0;font-size:1.5rem;margin-right:auto}
+button,.btn{background:none;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 11px;cursor:pointer;font:inherit;text-decoration:none}
+button[aria-pressed=true]{background:var(--on);color:#1b1d3a;border-color:var(--on)}
+nav{display:flex;gap:6px;overflow-x:auto;max-width:980px;margin:auto;padding:0 12px}
+article{display:grid;grid-template-columns:80px 1fr;gap:12px;padding:12px;margin-bottom:10px;background:var(--card);border-left:4px solid transparent}
+article.fav{border-color:var(--on)}
+img{width:80px;border-radius:4px}
+h2{font-size:1rem;margin:0}
+p{margin:4px 0;color:var(--dim)}
+.syn{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.acts{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>AniAgenda</h1>
+  <button id="only" aria-pressed="false">Solo mis series</button>
+  <button id="hiddenBtn" aria-pressed="false">Ocultas</button>
+  <button id="txt">Exportar .txt</button>
+  <button id="login" hidden>Iniciar sesión</button>
+</header>
+<nav id="days"></nav>
+<main><p id="status">Cargando…</p><div id="list"></div></main>
+<script type="module">
+import { firebaseConfig } from "./config.js";
+const TZ = "America/Santiago", $ = id => document.getElementById(id);
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) || d } catch { return d } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch {} };
+const state = { fav:{}, hidden:{}, seen:{}, ...load("state", {}) };
+let items = load("cache", []), only = false, showHidden = false, cloudWrite = null;
+
+const dayKey = t => new Intl.DateTimeFormat("en-CA",{timeZone:TZ}).format(t);
+const dayName = t => new Intl.DateTimeFormat("es-CL",{timeZone:TZ,weekday:"long"}).format(t);
+const hour = t => new Intl.DateTimeFormat("es-CL",{timeZone:TZ,hour:"2-digit",minute:"2-digit",hour12:false}).format(t);
+let day = dayName(Date.now());
+
+// Cambia un valor (null lo borra), lo guarda en el equipo y en la nube
+function set(group, id, value) {
+  if (value === null) delete state[group][id]; else state[group][id] = value;
+  save("state", state); cloudWrite?.(group, id, value); render();
+}
+
+const QUERY = `query($a:Int,$b:Int,$p:Int){Page(page:$p,perPage:50){pageInfo{hasNextPage}
+airingSchedules(airingAt_greater:$a,airingAt_lesser:$b,sort:TIME){episode airingAt media{id format isAdult
+title{romaji english}coverImage{large}description(asHtml:false)siteUrl externalLinks{url site type}}}}}`;
+
+async function refresh() {
+  const now = Math.floor(Date.now()/1000), all = [];
+  try {
+    for (let p = 1; p <= 10; p++) {
+      const r = await fetch("https://graphql.anilist.co", { method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({query:QUERY, variables:{a:now-86400, b:now+8*86400, p}}) });
+      if (!r.ok) throw new Error(r.status);
+      const page = (await r.json()).data.Page;
+      all.push(...page.airingSchedules);
+      if (!page.pageInfo.hasNextPage) break;
+    }
+    const first = dayKey(Date.now()), last = dayKey(Date.now()+6*86400e3);
+    items = all.filter(x => x.media.format === "TV" && !x.media.isAdult &&
+      dayKey(x.airingAt*1000) >= first && dayKey(x.airingAt*1000) <= last);
+    save("cache", items);
+    $("status").textContent = "Actualizado a las " + hour(Date.now()) + " (hora de Chile).";
+  } catch {
+    $("status").textContent = "No se pudo actualizar. Se muestra lo último guardado.";
+  }
+  render();
+}
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text; if (cls) e.className = cls; return e;
+}
+function button(text, fn) { const b = el("button", text); b.onclick = fn; return b }
+function left(t) {
+  const m = Math.round((t - Date.now())/60000);
+  return m <= 0 ? "ya se emitió" : `faltan ${Math.floor(m/1440)} d ${Math.floor(m%1440/60)} h ${m%60} min`;
+}
+
+function render() {
+  const names = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"];
+  $("days").replaceChildren(...names.map(n => {
+    const b = button(n[0].toUpperCase()+n.slice(1), () => { day = n; showHidden = false; render() });
+    b.setAttribute("aria-pressed", n === day); return b;
+  }));
+  $("only").setAttribute("aria-pressed", only);
+  $("hiddenBtn").setAttribute("aria-pressed", showHidden);
+  if (showHidden) {
+    const rows = Object.entries(state.hidden).map(([id, name]) => {
+      const p = el("p", name + " "); p.append(button("Restaurar", () => set("hidden", id, null))); return p;
+    });
+    $("list").replaceChildren(...(rows.length ? rows : [el("p","No has ocultado ninguna serie.")]));
+    return;
+  }
+  const list = items.filter(x => dayName(x.airingAt*1000) === day && !state.hidden[x.media.id]
+      && (!only || state.fav[x.media.id]))
+    .sort((a,b) => !!state.fav[b.media.id] - !!state.fav[a.media.id] || a.airingAt - b.airingAt);
+  $("list").replaceChildren(...list.map(card));
+  if (!list.length) $("list").append(el("p", only ? "Aún no sigues series de este día." : "No hay series para este día."));
+}
+
+function card({media:m, episode, airingAt}) {
+  const name = m.title.english || m.title.romaji, fav = !!state.fav[m.id], key = `${m.id}-${episode}`;
+  const a = el("article", "", fav ? "fav" : ""), img = el("img"), box = el("div");
+  img.src = m.coverImage.large; img.alt = ""; img.loading = "lazy";
+  const official = m.externalLinks.find(l => l.site === "Official Site");
+  const stream = m.externalLinks.find(l => l.type === "STREAMING");
+  const link = (text, url) => {
+    const e = el("a", text, "btn"); if (/^https?:/.test(url)) e.href = url;
+    e.target = "_blank"; e.rel = "noopener"; return e;
+  };
+  const acts = el("div","","acts");
+  acts.append(button(fav ? "Quitar de favoritos" : "Seguir", () => set("fav", m.id, fav ? null : name)),
+    button("No me interesa", () => { if (fav) set("fav", m.id, null); set("hidden", m.id, name) }));
+  if (official) acts.append(link("Página oficial", official.url));
+  if (stream) acts.append(link(stream.site, stream.url));
+  if (!official && !stream) acts.append(link("Ver en AniList", m.siteUrl));
+  const seen = el("label"), check = el("input");
+  check.type = "checkbox"; check.checked = !!state.seen[key];
+  check.onchange = () => set("seen", key, check.checked ? true : null);
+  seen.append(check, " Visto"); acts.append(seen);
+  box.append(el("h2", name), el("p", `Episodio ${episode} a las ${hour(airingAt*1000)}, ${left(airingAt*1000)}`),
+    el("p", (m.description || "").replace(/<[^>]*>/g,""), "syn"), acts);
+  a.append(img, box); return a;
+}
+
+$("only").onclick = () => { only = !only; showHidden = false; render() };
+$("hiddenBtn").onclick = () => { showHidden = !showHidden; render() };
+$("txt").onclick = () => {
+  const out = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"].map(d => {
+    const l = items.filter(x => state.fav[x.media.id] && dayName(x.airingAt*1000) === d);
+    return l.length ? d.toUpperCase() + "\r\n" + l.map(x => `- ${state.fav[x.media.id]} (${hour(x.airingAt*1000)} hrs)`).join("\r\n") : "";
+  }).filter(Boolean).join("\r\n\r\n");
+  const a = el("a"); a.href = URL.createObjectURL(new Blob(["\ufeff"+out], {type:"text/plain"}));
+  a.download = "mi_calendario_anime.txt"; a.click(); URL.revokeObjectURL(a.href);
+};
+
+// Sincronización: solo si config.js tiene los datos de Firebase
+async function sync() {
+  if (!firebaseConfig.apiKey) return;
+  const base = "https://www.gstatic.com/firebasejs/10.12.2/firebase-";
+  const [{initializeApp}, au, fs] = await Promise.all(
+    ["app","auth","firestore"].map(n => import(base + n + ".js")));
+  const app = initializeApp(firebaseConfig), auth = au.getAuth(app);
+  const db = fs.initializeFirestore(app, {localCache: fs.persistentLocalCache()});
+  let stop;
+  $("login").hidden = false;
+  $("login").onclick = () => auth.currentUser ? au.signOut(auth) : au.signInWithPopup(auth, new au.GoogleAuthProvider());
+  au.onAuthStateChanged(auth, user => {
+    stop?.(); cloudWrite = null;
+    $("login").textContent = user ? "Cerrar sesión" : "Iniciar sesión";
+    if (!user) return;
+    const ref = fs.doc(db, "users", user.uid);
+    cloudWrite = (g, id, v) => fs.setDoc(ref, {[g]:{[id]: v === null ? fs.deleteField() : v}}, {merge:true});
+    stop = fs.onSnapshot(ref, snap => {
+      if (snap.exists()) Object.assign(state, {fav:{}, hidden:{}, seen:{}}, snap.data());
+      else if (!snap.metadata.fromCache) fs.setDoc(ref, state); // primera vez: sube lo local
+      save("state", state); render();
+    });
+  });
+}
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+render(); refresh(); sync();
+setInterval(refresh, 30*60000); setInterval(render, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh() });
+</script>
+</body>
+</html>
